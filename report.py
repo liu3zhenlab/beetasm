@@ -55,8 +55,10 @@ def make(run, lineage, ref, ref_busco, extra=()):
                  'a different --similarity' % (100 * abs(a - b) / max(a, b)))
     L += ['## Screen', '']
     table(['Call'] + [h + x for h in A for x in (' contigs', ' Mb')],
-          [[k] + [i for h in scr for i in (scr[h]['calls'][k][0], '%.2f' % (scr[h]['calls'][k][1] / 1e6))]
-           for k in ('keep', 'organelle', 'contaminant', 'review')])
+          [[k if k != 'short' else 'short (up to {:,} bp)'.format(run.c['min_contig'])] +
+           [i for h in scr for i in (scr[h]['calls'][k][0], '%.2f' % (scr[h]['calls'][k][1] / 1e6))]
+           for k in ('keep', 'organelle', 'contaminant', 'short', 'review')
+           if k != 'short' or run.c.get('min_contig')])
     for h in scr:
         for t, x in scr[h]['contaminant_taxa']:
             L.append('- %s contaminant: %s, %.2f Mb' % (h, t, x / 1e6))

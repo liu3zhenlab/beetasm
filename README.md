@@ -5,7 +5,7 @@ assembly for an inbred, each with nine nuclear chromosomes and the chloroplast a
 
 ```
 HiFi BAM(s) -> FASTQ -+-> hifiasm (heterozygous: hap1, hap2, primary; inbred: primary)
-                      |     -> remove organelle and contaminant contigs            -> BUSCO
+                      |     -> remove organelle, contaminant and short contigs     -> BUSCO
                       |     -> scaffold on the nine EL10.2 chromosomes (RagTag) -+
                       |                                                          |
                       +-> Oatk: chloroplast (pt) and mitochondrion (mt) ---------+-> final assembly -> report
@@ -126,7 +126,8 @@ Useful options (`beetasm run -h` lists all):
 | `--hom-cov` | detect | set the homozygous coverage yourself |
 | `--similarity` | hifiasm's | hifiasm `-s`; try 0.45 if one haplotype is much larger than the other |
 | `--drop-review` | off | also remove contigs called "review" |
-| `--max-removed` | `40m` | stop if the screen would remove more than this from a haplotype |
+| `--min-contig` | 10000 | keep only nuclear contigs longer than this (bp); 0 keeps all |
+| `--max-removed` | `40m` | stop if the screen would remove more than this from a haplotype; short contigs do not count |
 | `--oatk-cov` | automatic | Oatk coverage cutoff, see section 5 |
 | `--skip-organelle` | off | leave out pt and mt |
 | `--skip-busco` | off | leave out BUSCO |
@@ -156,7 +157,7 @@ Steps: `reads assemble screen scaffold organelle merge busco report` (or one ass
 | `04_scaffold/X.hap1.scaffold.fasta` | Nuclear scaffolds only, with `.agp` |
 | `04_organelle/X.pt.fasta`, `X.mt.fasta` | Chloroplast and mitochondrial genomes; Oatk's own output is in `oatk_c*/` |
 | `03_screen/X.hap1.clean.fasta` | Screened contigs |
-| `03_screen/X.hap1.removed.fasta` | Contigs that were removed |
+| `03_screen/X.hap1.removed.fasta` | Contigs that were removed, short ones included |
 | `03_screen/X.hap1.screen.tsv` | Evidence and call for every contig |
 | `02_hifiasm/X.{primary,hap1,hap2}.fasta` | Contigs before screening |
 | `05_busco/` | BUSCO output for the primary, hap1 and hap2 |
@@ -184,11 +185,16 @@ hifiasm again with the right `--hom-cov`, reusing the read corrections.
 |---|---|---|
 | organelle | at least 80% matches an organelle genome | no |
 | contaminant | at least 3% foreign k-mers, over 5 times the plant k-mers, and under 10% aligned to EL10.2 | no |
+| short | not organelle or contaminant, but 10,000 bp or shorter (`--min-contig`) | no |
 | review | mixed evidence, or no sign of being beet | yes, unless `--drop-review` |
 | keep | everything else | yes |
 
 The 3% default was set on one beet genome, so look at the `screen.tsv` of a new sample.
-The step stops without scaffolding if it would remove over 40 Mb or any contig over 1 Mb.
+The step stops without scaffolding if it would remove over 40 Mb or any contig over 1 Mb; short contigs do not count.
+
+**Short contigs** are removed before scaffolding, so the final assembly has none, neither in a chromosome nor
+unplaced. They are in `03_screen/*.removed.fasta`. To use this on a run made with 0.3.0 or earlier, repeat its
+command with `--redo screen`; to keep such a run as it was, add `--min-contig 0`.
 
 **Scaffolding.** Only the nine nuclear chromosomes of EL10.2 are used, so no contig is placed on its unplaced
 scaffolds or on its mt and pt. Contigs that match no chromosome stay as unplaced contigs.

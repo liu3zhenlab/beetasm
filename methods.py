@@ -9,7 +9,7 @@ WHAT = dict(reads='BAM to FASTQ', assemble='Assembly', screen='Organelle and con
 # work done inside beetasm, which has no command line of its own
 INSIDE = dict(reads='beetasm.py then counts the reads and removes ".part" from the file names.',
               assemble='beetasm.py then writes the GFA contigs as FASTA.',
-              screen='screen.py then calls each contig keep, organelle, contaminant or review.',
+              screen='screen.py then calls each contig keep, organelle, contaminant, short or review.',
               scaffold='beetasm.py then removes the "_RagTag" suffix from the sequence names.',
               organelle='organelle.py checks after each Oatk run that both genomes are one complete circle, and turns pt '
                         'to the start and strand of the reference chloroplast, and mt to the first base of cox1 on the '
@@ -119,6 +119,8 @@ def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release='', org=N
              'to EL10.2. Contigs with mixed evidence were %s.' % (
                  pct(c['organelle_cov']), pct(c['foreign_frac']), pct(c['max_ref_cov']),
                  'also removed' if c['drop_review'] else 'kept and marked for review'))
+    if c.get('min_contig'):
+        p.append('Contigs of {:,} bp or shorter were also removed.'.format(c['min_contig']))
     p.append('The remaining contigs were ordered and oriented on the nine nuclear chromosomes of EL10.2, without its unplaced and '
              'organelle sequences, with RagTag scaffold (%s; -u, minimap2 '
              'options %s)%s.' % (v('ragtag.py'), c['mm2_params'], '' if inbred else ', separately for each haplotype'))

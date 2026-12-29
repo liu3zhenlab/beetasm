@@ -1,4 +1,4 @@
-"""Classify contigs as organelle, contaminant, review or keep."""
+"""Classify contigs as organelle, contaminant, short, review or keep."""
 import collections
 
 PLANT = '33090'
@@ -65,7 +65,8 @@ def call(org, ref, foreign, plant, organelle_cov, foreign_frac, max_ref_cov):
     return 'keep'
 
 
-def classify(fa, orgpaf, refpaf, kout, taxfile, out, organelle_cov, foreign_frac, max_ref_cov, drop_review):
+def classify(fa, orgpaf, refpaf, kout, taxfile, out, organelle_cov, foreign_frac, max_ref_cov, drop_review,
+             min_contig=0):
     from beetasm import fasta, write_fasta
     group, name = taxonomy(taxfile)
     org, ref, kr = coverage(orgpaf, .9), coverage(refpaf), {}
@@ -80,8 +81,8 @@ def classify(fa, orgpaf, refpaf, kout, taxfile, out, organelle_cov, foreign_frac
             if t != '0':
                 n[group(t)] += int(k)
         kr[x[1]] = (x[2], n['foreign'] / max(tot, 1), n['plant'] / max(tot, 1))
-    drop = {'organelle', 'contaminant'} | ({'review'} if drop_review else set())
-    calls = {k: [0, 0] for k in ('keep', 'organelle', 'contaminant', 'review')}
+    drop = {'organelle', 'contaminant', 'short'} | ({'review'} if drop_review else set())
+    calls = {k: [0, 0] for k in ('keep', 'organelle', 'contaminant', 'short', 'review')}
     removed, big, lengths, taxa = 0, [], [], collections.Counter()
     with open(out + '.screen.tsv', 'w') as o, open(out + '.clean.fasta', 'w') as f, \
             open(out + '.removed.fasta', 'w') as rm:
@@ -93,6 +94,8 @@ def classify(fa, orgpaf, refpaf, kout, taxfile, out, organelle_cov, foreign_frac
             t, fk, pk = kr[c]
             oc, rc, L, u = org.get(c, 0), ref.get(c, 0), len(s), s.upper()
             k = call(oc, rc, fk, pk, organelle_cov, foreign_frac, max_ref_cov)
+            if k in ('keep', 'review') and L <= min_contig:
+                k = 'short'
             calls[k][0] += 1
             calls[k][1] += L
             o.write('%s\t%d\t%.3f\t%.3f\t%.3f\t%s\t%.3f\t%.3f\t%s\n' % (
@@ -101,8 +104,9 @@ def classify(fa, orgpaf, refpaf, kout, taxfile, out, organelle_cov, foreign_frac
                 taxa[name.get(t, t)] += L
             if k in drop:
                 write_fasta(rm, c, s)
-                removed += L
-                if L > 1e6:
+                if k != 'short':             # the safety limit is about wrong calls, not about length
+                    removed += L
+                if L > 1e6 and k != 'short':
                     big.append(c)
             else:
                 write_fasta(f, c, s)

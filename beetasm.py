@@ -7,7 +7,7 @@ BAM -> reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organ
 """
 import argparse, collections, glob, gzip, json, math, os, re, shlex, shutil, subprocess, sys, time, zipfile
 
-VERSION = '0.3.0'
+VERSION = '0.4.0'
 HOME = os.path.dirname(os.path.realpath(__file__))
 RES = os.environ.get('BEETASM_RESOURCES', os.path.join(HOME, 'resources'))
 LINEAGE = 'eudicotyledons_odb12'
@@ -59,10 +59,11 @@ STEP_TOOLS = dict(reads=['samtools', 'bgzip'], assemble=['hifiasm'], screen=['mi
 AFFECTS = dict(prefix='reads', bams='reads', min_rq='reads', genome_size='assemble', hom_cov='assemble',
                purge_level='assemble', similarity='assemble', hifiasm_args='assemble',
                organelle_cov='screen', foreign_frac='screen', max_ref_cov='screen', max_removed='screen',
-               drop_review='screen', mm2_params='scaffold', scaffold_on='scaffold', oatk_cov='organelle', skip_organelle='organelle',
+               drop_review='screen', min_contig='screen', mm2_params='scaffold', scaffold_on='scaffold', oatk_cov='organelle', skip_organelle='organelle',
                skip_busco='busco')
 # settings that older versions did not record, with the value they stood for
-OLD_SETTINGS = dict(genome_type='heterozygous', scaffold_on='all EL10.2 sequences', oatk_cov=0, skip_organelle=False)
+OLD_SETTINGS = dict(genome_type='heterozygous', scaffold_on='all EL10.2 sequences', oatk_cov=0, skip_organelle=False,
+                    min_contig=0)
 
 
 def steps_of(genome_type):
@@ -543,7 +544,7 @@ class Run:
            % (q(res('kraken2')), self.t, q(out), q(out), q(fa)))
         r = classify(fa, out + '.organelle.paf', out + '.ref.paf', out + '.kraken.out',
                      res('kraken2', 'ktaxonomy.tsv'), out, c['organelle_cov'], c['foreign_frac'],
-                     c['max_ref_cov'], c['drop_review'])
+                     c['max_ref_cov'], c['drop_review'], c.get('min_contig', 0))
         json.dump(r, open(out + '.screen.json', 'w'), indent=1)
         for k, v in r['calls'].items():
             say('%s %s: %d contigs, %d bp' % (hap, k, v[0], v[1]))
@@ -749,11 +750,13 @@ def cmd_run(a):
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', a.prefix):
         die('--prefix may contain only letters, digits, _ . -')
     size(a.genome_size), size(a.max_removed)
+    if a.min_contig < 0:
+        die('--min-contig cannot be negative')
     new = dict(genome_type=a.genome_type, prefix=a.prefix, bams=[[b, os.path.getsize(b)] for b in bams], min_rq=a.min_rq,
                genome_size=a.genome_size, hom_cov=a.hom_cov, purge_level=purge_level(a.genome_type, a.purge_level),
                similarity=a.similarity, hifiasm_args=a.hifiasm_args, organelle_cov=a.organelle_cov,
                foreign_frac=a.foreign_frac, max_ref_cov=a.max_ref_cov, max_removed=a.max_removed,
-               drop_review=a.drop_review, mm2_params=a.mm2_params, skip_busco=a.skip_busco,
+               drop_review=a.drop_review, min_contig=a.min_contig, mm2_params=a.mm2_params, skip_busco=a.skip_busco,
                scaffold_on='nuclear chromosomes', oatk_cov=a.oatk_cov, skip_organelle=a.skip_organelle)
     live = active_jobs(out)
     if live:
@@ -903,7 +906,10 @@ def make_parser():
     g.add_argument('--foreign-frac', type=float, default=.03, help='contaminant: minimum fraction of foreign k-mers')
     g.add_argument('--max-ref-cov', type=float, default=.1, help='contaminant: maximum fraction aligned to EL10.2')
     g.add_argument('--drop-review', action='store_true', help='also remove contigs called "review"')
-    g.add_argument('--max-removed', default='40m', help='stop if more than this is removed from an assembly')
+    g.add_argument('--min-contig', type=int, default=10000,
+                   help='keep only nuclear contigs longer than this (bp); 0 = keep all')
+    g.add_argument('--max-removed', default='40m', help='stop if more than this is removed from an assembly as '
+                   'organelle, contaminant or review')
     g = r.add_argument_group('scaffolding')
     g.add_argument('--mm2-params', default='-x asm10', help='minimap2 options for RagTag')
     g = r.add_argument_group('organelles')
