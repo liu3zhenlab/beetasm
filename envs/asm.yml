@@ -1,0 +1,9 @@
+channels: [conda-forge, bioconda, nodefaults]
+dependencies:
+  - python>=3.9
+  - hifiasm=0.25.0
+  - minimap2
+  - ragtag=2.1.0
+  - kraken2
+  - samtools>=1.17
+  - htslib>=1.17

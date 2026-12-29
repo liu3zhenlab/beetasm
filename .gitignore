@@ -1,0 +1,9 @@
+# software environments and logs (install.sh); keep the environment definitions
+/envs/*
+!/envs/*.yml
+# reference data (beetasm setup)
+/resources/
+# local settings
+/tools.conf
+__pycache__/
+*.pyc

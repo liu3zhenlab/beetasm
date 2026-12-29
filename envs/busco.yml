@@ -1,0 +1,7 @@
+channels: [conda-forge, bioconda, nodefaults]
+dependencies:
+  - python=3.12
+  - busco=6.0.0
+  - sepp=4.5.6
+  - miniprot=0.18
+  - hmmer=3.4
