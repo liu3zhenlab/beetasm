@@ -5,6 +5,16 @@ PLANT = '33090'
 FOREIGN = {'2', '2157', '10239', '4751', '33208'}   # bacteria, archaea, viruses, fungi, animals
 
 
+def merged(intervals):
+    """total length of overlapping intervals"""
+    tot = end = 0
+    for s, e in sorted(intervals):
+        if e > end:
+            tot += e - max(s, end)
+            end = e
+    return tot
+
+
 def coverage(paf, min_identity=0):
     """fraction of each query covered by its merged alignments"""
     iv, ln = collections.defaultdict(list), {}
@@ -13,15 +23,7 @@ def coverage(paf, min_identity=0):
         if int(x[9]) / max(1, int(x[10])) >= min_identity:
             iv[x[0]].append((int(x[2]), int(x[3])))
             ln[x[0]] = int(x[1])
-    r = {}
-    for c, v in iv.items():
-        tot = end = 0
-        for s, e in sorted(v):
-            if e > end:
-                tot += e - max(s, end)
-                end = e
-        r[c] = tot / ln[c]
-    return r
+    return {c: merged(v) / ln[c] for c, v in iv.items()}
 
 
 def taxonomy(path):

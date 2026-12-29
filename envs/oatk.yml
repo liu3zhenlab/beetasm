@@ -1,0 +1,4 @@
+channels: [conda-forge, bioconda, nodefaults]
+dependencies:
+  - oatk=1.0
+  - hmmer=3.4

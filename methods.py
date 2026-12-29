@@ -2,14 +2,19 @@
 import glob, os, re, shlex
 from concurrent.futures import ThreadPoolExecutor
 
-ORDER = ('samtools', 'bgzip', 'hifiasm', 'minimap2', 'kraken2', 'ragtag.py', 'busco')
+ORDER = ('samtools', 'bgzip', 'hifiasm', 'minimap2', 'kraken2', 'ragtag.py', 'oatk', 'nhmmscan', 'busco')
 WHAT = dict(reads='BAM to FASTQ', assemble='Assembly', screen='Organelle and contaminant screen',
-            scaffold='Scaffolding on EL10.2', busco='BUSCO')
+            scaffold='Scaffolding on the EL10.2 chromosomes',
+            organelle='Chloroplast and mitochondrion', merge='Final assembly', busco='BUSCO')
 # work done inside beetasm, which has no command line of its own
 INSIDE = dict(reads='beetasm.py then counts the reads and removes ".part" from the file names.',
               assemble='beetasm.py then writes the GFA contigs as FASTA.',
               screen='screen.py then calls each contig keep, organelle, contaminant or review.',
-              scaffold='beetasm.py then removes the "_RagTag" suffix from the sequence names.')
+              scaffold='beetasm.py then removes the "_RagTag" suffix from the sequence names.',
+              organelle='organelle.py checks after each Oatk run that both genomes are one complete circle, and turns pt '
+                        'to the start and strand of the reference chloroplast, and mt to the first base of cox1 on the '
+                        'plus strand, before the alignment.',
+              merge='organelle.py joins the nuclear scaffolds, pt and mt into one FASTA and AGP file per assembly.')
 
 
 def read_log(path):
@@ -40,7 +45,7 @@ def run_command(run, parser):
     x = ['beetasm run', '--genome-type ' + run.type, '-b ' + ' '.join(map(shlex.quote, run.c['bams'])),
          '-p ' + run.pre, '-o ' + shlex.quote(run.out)]
     for k, v in run.c['settings'].items():
-        if k in ('genome_type', 'prefix', 'bams') or v == parser.get_default(k) or (
+        if k in ('genome_type', 'prefix', 'bams', 'scaffold_on') or v == parser.get_default(k) or (
                 k == 'purge_level' and v in (0, 3)):
             continue
         o = '--' + k.replace('_', '-')
@@ -59,9 +64,11 @@ def collect(run, version_of):
         v.setdefault('beetasm', run.c['version'])
         for t, x in v.items():
             seen.setdefault(t, set()).add(x)
-    late = [t for t in ORDER if t not in seen and not (t == 'busco' and run.c['skip_busco'])]
+    skip = {t for t, k in (('busco', 'skip_busco'), ('oatk', 'skip_organelle'), ('nhmmscan', 'skip_organelle'))
+            if run.c.get(k)}
+    late = [t for t in ORDER if t not in seen and t not in skip]
     with ThreadPoolExecutor(8) as ex:        # some tools start slowly
-        for t, x in zip(late, ex.map(lambda t: version_of(t, 'busco' if t == 'busco' else 'asm'), late)):
+        for t, x in zip(late, ex.map(version_of, late)):
             seen[t] = {x or 'unknown'}
     ver = {t: ' and '.join(sorted(x)) for t, x in seen.items()}
     if not run.c['skip_busco']:              # programs that BUSCO itself reports
@@ -74,7 +81,7 @@ def collect(run, version_of):
     return cmds, ver, late
 
 
-def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release=''):
+def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release='', org=None, oatkdb=''):
     c, inbred = run.c, run.type == 'inbred'
     n, gb = sum(f['reads'] for f in reads['files']), sum(f['bases'] for f in reads['files']) / 1e9
     hif = ' '.join(cmds.get('assemble', []))
@@ -112,8 +119,25 @@ def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release=''):
              'to EL10.2. Contigs with mixed evidence were %s.' % (
                  pct(c['organelle_cov']), pct(c['foreign_frac']), pct(c['max_ref_cov']),
                  'also removed' if c['drop_review'] else 'kept and marked for review'))
-    p.append('The remaining contigs were ordered and oriented on EL10.2 with RagTag scaffold (%s; -u, minimap2 '
+    p.append('The remaining contigs were ordered and oriented on the nine nuclear chromosomes of EL10.2, without its unplaced and '
+             'organelle sequences, with RagTag scaffold (%s; -u, minimap2 '
              'options %s)%s.' % (v('ragtag.py'), c['mm2_params'], '' if inbred else ', separately for each haplotype'))
+    if org:
+        done = [(k, n) for k, n in (('pt', 'chloroplast'), ('mt', 'mitochondrial')) if org[k]['complete']]
+        p.append('Organelle genomes were assembled from the same HiFi reads with Oatk (%s; -k 1001; nhmmscan %s) and '
+                 'the OatkDB embryophyta gene profiles (%s).' % (v('oatk'), v('nhmmscan'), oatkdb))
+        for k, n in done:
+            p.append('The %s genome (%s) was one circle of %s bp, with a syncmer coverage cutoff of %d.' % (
+                n, k, '{:,}'.format(org[k]['length']), org[k]['cutoff']))
+        if org['pt'].get('rotated'):
+            p.append('The chloroplast genome was rotated to the start of the reference %s, the first base of the large '
+                     'single-copy region.' % organelles[0])
+        if org['mt'].get('rotated'):
+            p.append('The mitochondrial genome was rotated to start at the first base of cox1 on the plus strand, a '
+                     'convention of beetasm.')
+        if done:
+            p.append('%s merged with the nuclear scaffolds to give the final assembly%s.' % (
+                'Both were' if len(done) == 2 else 'It was', '' if inbred else ' of each haplotype'))
     if not c['skip_busco']:
         dep = ['%s %s' % (t, v(t)) for t in ('miniprot', 'HMMER') if t in ver]
         p.append('Gene completeness was assessed with BUSCO (%s%s) in genome mode with the %s gene set, on %s.' % (
@@ -124,11 +148,11 @@ def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release=''):
     return ' '.join(p)
 
 
-def section(run, reads, asm, lineage, organelles, resources, home, parser, version_of):
+def section(run, reads, asm, lineage, organelles, resources, home, parser, version_of, org=None, oatkdb=''):
     cmds, ver, late = collect(run, version_of)
     f = os.path.join(resources, 'kraken2', 'release.txt')
     release = open(f).read().strip() if os.path.exists(f) else ''
-    L = ['## Procedure', '', paragraph(run, reads, asm, cmds, ver, lineage, organelles, release), '']
+    L = ['## Procedure', '', paragraph(run, reads, asm, cmds, ver, lineage, organelles, release, org, oatkdb), '']
     if late:
         L += ['The logs of this run have no version of %s; the installed version was read when this report was '
               'made.' % ', '.join(late), '']
@@ -141,10 +165,10 @@ def section(run, reads, asm, lineage, organelles, resources, home, parser, versi
           '', '```bash'] + ['%s=%s' % (k, shlex.quote(d)) for k, d in places] + ['```', '']
     for i, (s, c) in enumerate(cmds.items(), 1):
         kind, _, arg = s.partition('.')
-        if kind == 'busco' and run.c['skip_busco']:
+        if (kind == 'busco' and run.c['skip_busco']) or (kind == 'organelle' and run.c['skip_organelle']):
             continue
         L += ['**%d. %s%s** (`%s`)' % (i, WHAT[kind], ', ' + arg if arg else '', s), '']
-        L += (['```bash'] + [shorten(x, places) for x in c] + ['```', '']) if c else ['No commands found in its log.', '']
+        L += (['```bash'] + [shorten(x, places) for x in c] + ['```', '']) if c else ([] if kind == 'merge' else ['No commands found in its log.', ''])
         if kind in INSIDE:
             L += [INSIDE[kind], '']
     return L

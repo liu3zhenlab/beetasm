@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """beetasm: assembly of beet genomes from PacBio HiFi BAM files.
 
-BAM -> reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organelle/contaminant screen -> RagTag on EL10.2
-                      + BUSCO + report.  Runs locally or as linked SLURM jobs; resumable.
+BAM -> reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organelle/contaminant screen
+    -> RagTag on the EL10.2 chromosomes -> merged with pt and mt, which Oatk assembles from the reads
+    + BUSCO + report.  Runs locally or as linked SLURM jobs; resumable.
 """
 import argparse, collections, glob, gzip, json, math, os, re, shlex, shutil, subprocess, sys, time, zipfile
 
-VERSION = '0.2.0'
+VERSION = '0.3.0'
 HOME = os.path.dirname(os.path.realpath(__file__))
 RES = os.environ.get('BEETASM_RESOURCES', os.path.join(HOME, 'resources'))
 LINEAGE = 'eudicotyledons_odb12'
@@ -15,6 +16,11 @@ KRAKEN_SIZE = 11279289796
 ORGANELLES = 'KR230391.1,NC_002511.2,NC_015099.1,FP885834.1,BA000024.1'
 EL10_ZIP = ('https://api.ncbi.nlm.nih.gov/datasets/v2/genome/accession/GCF_026745355.1/download'
             '?include_annotation_type=GENOME_FASTA')
+OATKDB = 'v20230921'
+OATKDB_URL = 'https://raw.githubusercontent.com/c-zhou/OatkDB/main/%s/' % OATKDB
+OATKDB_FILES = ['embryophyta_%s.fam%s' % (o, x) for o in ('mito', 'pltd') for x in ('', '.h3f', '.h3i', '.h3m', '.h3p')]
+# where pt and mt start: the reference and the first and last base (1-based, plus strand) to look for
+START = dict(pt=('KR230391.1', 1, 3100), mt=('NC_002511.2', 238654, 240228))      # mt: the cox1 gene
 EL10_URL = ('https://ftp.ncbi.nlm.nih.gov/genomes/all/GCF/026/745/355/GCF_026745355.1_EL10.2/'
             'GCF_026745355.1_EL10.2_genomic.fna.gz')
 
@@ -26,10 +32,12 @@ STEPS = collections.OrderedDict([
     ('screen.hap2',   (('assemble',), 16, '48G', '3:00:00')),
     ('scaffold.hap1', (('screen.hap1',), 16, '64G', '4:00:00')),
     ('scaffold.hap2', (('screen.hap2',), 16, '64G', '4:00:00')),
+    ('organelle',     (('assemble',), 16, '64G', '6:00:00')),
+    ('merge',         (('scaffold.hap1', 'scaffold.hap2', 'organelle'), 1, '8G', '0:30:00')),
     ('busco.primary', (('assemble',), 16, '48G', '4:00:00')),
     ('busco.hap1',    (('screen.hap1',), 16, '48G', '4:00:00')),
     ('busco.hap2',    (('screen.hap2',), 16, '48G', '4:00:00')),
-    ('report',        (('scaffold.hap1', 'scaffold.hap2', 'busco.primary', 'busco.hap1', 'busco.hap2'),
+    ('report',        (('merge', 'busco.primary', 'busco.hap1', 'busco.hap2'),
                        1, '4G', '0:30:00')),
 ])
 # an inbred has one assembly instead of two haplotypes
@@ -38,17 +46,23 @@ INBRED_STEPS = collections.OrderedDict([
     ('assemble',         STEPS['assemble']),
     ('screen.primary',   STEPS['screen.hap1']),
     ('scaffold.primary', (('screen.primary',),) + STEPS['scaffold.hap1'][1:]),
+    ('organelle',        STEPS['organelle']),
+    ('merge',            (('scaffold.primary', 'organelle'),) + STEPS['merge'][1:]),
     ('busco.primary',    (('screen.primary',),) + STEPS['busco.hap1'][1:]),
-    ('report',           (('scaffold.primary', 'busco.primary'),) + STEPS['report'][1:]),
+    ('report',           (('merge', 'busco.primary'),) + STEPS['report'][1:]),
 ])
 # programs whose versions are written to the log of each step
 STEP_TOOLS = dict(reads=['samtools', 'bgzip'], assemble=['hifiasm'], screen=['minimap2', 'kraken2'],
-                  scaffold=['ragtag.py', 'minimap2'], busco=['busco'], report=[])
+                  scaffold=['ragtag.py', 'minimap2'], organelle=['oatk', 'nhmmscan', 'minimap2'], merge=[],
+                  busco=['busco'], report=[])
 # which step a setting first affects
 AFFECTS = dict(prefix='reads', bams='reads', min_rq='reads', genome_size='assemble', hom_cov='assemble',
                purge_level='assemble', similarity='assemble', hifiasm_args='assemble',
                organelle_cov='screen', foreign_frac='screen', max_ref_cov='screen', max_removed='screen',
-               drop_review='screen', mm2_params='scaffold', skip_busco='report')
+               drop_review='screen', mm2_params='scaffold', scaffold_on='scaffold', oatk_cov='organelle', skip_organelle='organelle',
+               skip_busco='busco')
+# settings that older versions did not record, with the value they stood for
+OLD_SETTINGS = dict(genome_type='heterozygous', scaffold_on='all EL10.2 sequences', oatk_cov=0, skip_organelle=False)
 
 
 def steps_of(genome_type):
@@ -107,13 +121,18 @@ def sh(cmd, kind='asm', stderr=None):
         die('command failed (exit %d): %s' % (r.returncode, cmd))
 
 
-def version_of(tool, kind='asm'):
+def version_args(tool):
+    return ['-h'] if tool == 'nhmmscan' else ['--version']       # nhmmscan has no --version
+
+
+def version_of(tool):
+    kind = [k for k, v in TOOLS.items() if tool in v][0]
     p = shutil.which(tool, path=tool_env(kind)['PATH'])
     if not p:
         return None
     try:
-        r = subprocess.run([p, '--version'], env=tool_env(kind), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           universal_newlines=True)
+        r = subprocess.run([p] + version_args(tool), env=tool_env(kind), stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True)
     except OSError:
         return None
     m = re.search(r'\d+\.\d[\w.-]*', r.stdout)
@@ -121,7 +140,8 @@ def version_of(tool, kind='asm'):
 
 
 q = shlex.quote
-TOOLS = dict(asm=['samtools', 'bgzip', 'hifiasm', 'minimap2', 'kraken2', 'ragtag.py'], busco=['busco'])
+TOOLS = dict(asm=['samtools', 'bgzip', 'hifiasm', 'minimap2', 'kraken2', 'ragtag.py'], busco=['busco'],
+             oatk=['oatk', 'nhmmscan'])
 
 
 # ---------------------------------------------------------------- resources
@@ -131,6 +151,25 @@ def res(*p):
 
 def ref_fasta():
     return res('EL10.2', 'EL10.2v1.fasta')
+
+
+def chr_fasta():
+    """the nuclear chromosomes of EL10.2: the only sequences used for scaffolding"""
+    return res('EL10.2', 'EL10.2v1.nuclear_chr.fasta')
+
+
+def make_chr_fasta():
+    if os.path.exists(chr_fasta()):
+        return
+    part = chr_fasta() + '.%d.part' % os.getpid()
+    try:
+        with open(part, 'w') as f:
+            for n, s in fasta(ref_fasta()):
+                if re.fullmatch(r'chr\d+', n):
+                    write_fasta(f, n, s)
+    except OSError as e:
+        die('cannot write %s (%s); the owner of the resources should run "beetasm setup"' % (chr_fasta(), e.strerror))
+    os.rename(part, chr_fasta())
 
 
 def lineage_dir():
@@ -176,6 +215,9 @@ def resource_problems(deep=False):
     for f in ('hash.k2d', 'opts.k2d', 'taxo.k2d', 'ktaxonomy.tsv'):
         if not os.path.exists(res('kraken2', f)):
             bad.append('Kraken2 database file missing: ' + res('kraken2', f))
+    miss = [f for f in OATKDB_FILES if not os.path.exists(res('oatkdb', f))]
+    if miss:
+        bad.append('Oatk gene database incomplete: %s: %s' % (res('oatkdb'), ' '.join(miss)))
     if not os.path.exists(os.path.join(lineage_dir(), 'dataset.cfg')):
         bad.append('BUSCO lineage missing: ' + lineage_dir())
     return bad
@@ -259,6 +301,14 @@ def get_kraken(a):
     os.remove(tar)
 
 
+def get_oatkdb(a):
+    for f in OATKDB_FILES:
+        if a.oatkdb:
+            shutil.copy(os.path.join(a.oatkdb, f), res('oatkdb', f))
+        elif not os.path.exists(res('oatkdb', f)):
+            fetch(OATKDB_URL + f, res('oatkdb', f))
+
+
 def get_busco(a):
     if a.busco:
         shutil.copytree(a.busco, lineage_dir(), dirs_exist_ok=True)
@@ -269,12 +319,13 @@ def get_busco(a):
 
 def cmd_setup(a):
     """fill the resource directory: copy local files where given, otherwise download"""
-    for d in ('EL10.2', 'organelles', 'kraken2', 'busco_downloads/lineages'):
+    for d in ('EL10.2', 'organelles', 'kraken2', 'oatkdb', 'busco_downloads/lineages'):
         os.makedirs(res(d), exist_ok=True)
     for what, target, get in (
             ('EL10.2 reference', ref_fasta(), get_ref),
             ('organelle genomes', res('organelles', 'organelles.fasta'), get_organelles),
             ('Kraken2 database (16 GB)', res('kraken2', 'hash.k2d'), get_kraken),
+            ('Oatk gene database', res('oatkdb', OATKDB_FILES[-1]), get_oatkdb),
             ('BUSCO lineage ' + LINEAGE, os.path.join(lineage_dir(), 'dataset.cfg'), get_busco)):
         if os.path.exists(target):
             say(what + ': already there')
@@ -285,6 +336,8 @@ def cmd_setup(a):
         except (SystemExit, OSError) as e:
             say('FAILED: %s: %s' % (what, e))
     bad = resource_problems(deep=True)
+    if os.path.exists(ref_fasta()):
+        make_chr_fasta()
     if bad:
         die('setup is incomplete; run it again to retry the missing parts:\n  ' + '\n  '.join(bad))
     say('all resources are ready in ' + RES)
@@ -304,9 +357,10 @@ def cmd_check(a):
             v = ''
             if p:
                 try:
-                    r = subprocess.run([p, '--version'], env=tool_env(kind), stdout=subprocess.PIPE,
+                    r = subprocess.run([p] + version_args(t), env=tool_env(kind), stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, universal_newlines=True)
-                    v = (r.stdout.strip().splitlines() or ['?'])[0]
+                    v = ([l for l in r.stdout.splitlines() if re.search(r'\d\.\d', l)] or
+                         r.stdout.strip().splitlines() or ['?'])[0]
                     if r.returncode:
                         ok, v = False, 'DOES NOT RUN: ' + v
                 except OSError as e:         # e.g. a script whose interpreter has gone
@@ -506,7 +560,7 @@ class Run:
         if os.path.isdir(rt):                # RagTag would silently reuse older alignments
             shutil.rmtree(rt)
         sh('ragtag.py scaffold %s %s -u -t %d -o %s --mm2-params %s' % (
-            q(ref_fasta()), q(self.p('03_screen', '%s.%s.clean.fasta' % (self.pre, hap))),
+            q(chr_fasta()), q(self.p('03_screen', '%s.%s.clean.fasta' % (self.pre, hap))),
             self.t, q(rt), q(self.c['mm2_params'])))
         L = {}
         with open(out + '.fasta', 'w') as o:
@@ -525,6 +579,81 @@ class Run:
         h, v = [l.split() for l in open(rt + '/ragtag.scaffold.stats')][:2]
         json.dump(dict(lengths=L, chr_bp=placed, ragtag=dict(zip(h, map(int, v)))), open(out + '.json', 'w'), indent=1)
 
+    # 4 ---- chloroplast and mitochondrion, from the reads
+    def organelle(self):
+        from organelle import oatk_contigs, paf_summary, problem, rotate
+        if self.c['skip_organelle']:
+            return say('skipped')
+        d = self.d('04_organelle')
+        for f in glob.glob(glob.escape(d) + '/*'):          # results of an earlier attempt
+            shutil.rmtree(f) if os.path.isdir(f) else os.remove(f)
+        asm = json.load(open(self.p('02_hifiasm', 'assembly.json')))
+        reads = ' '.join(q(f['fastq']) for f in json.load(open(self.p('01_reads', 'reads.json')))['files'])
+        nuclear = asm['hom_cov'] or asm['expected']
+        # Oatk advises a cutoff of 5-10 times the nuclear coverage; others are tried if a circle is not complete
+        cuts = [self.c['oatk_cov']] if self.c['oatk_cov'] else [max(10, round(i * nuclear)) for i in (6, 4, 9)]
+        best = {}                            # organelle: (problem, cutoff, contigs)
+        for c in cuts:
+            o = '%s/oatk_c%d' % (d, c)
+            os.makedirs(o)
+            sh('oatk -k 1001 -c %d -t %d -m %s -p %s -o %s %s' % (
+                c, self.t, q(res('oatkdb', 'embryophyta_mito.fam')), q(res('oatkdb', 'embryophyta_pltd.fam')),
+                q(o + '/' + self.pre), reads), 'oatk')
+            for tmp in glob.glob(glob.escape(o) + '/tmp_*'):
+                shutil.rmtree(tmp)
+            for k, x in (('pt', 'pltd'), ('mt', 'mito')):
+                ctg = oatk_contigs('%s/%s.%s.ctg.fasta' % (o, self.pre, x))
+                p = problem(k, ctg)
+                say('cutoff %d, %s: %s' % (c, k, p or 'one circle of %d bp' % len(ctg[0][0])))
+                if k not in best or (best[k][0] and not p):
+                    best[k] = (p, c, ctg)
+            if not any(b[0] for b in best.values()):
+                break
+        refs, info, warn = dict(fasta(res('organelles', 'organelles.fasta'))), {}, []
+        for k, (p, c, ctg) in best.items():
+            info[k] = dict(complete=not p, problem=p, cutoff=c)
+            if p:
+                warn.append('no complete %s genome (%s); it is not in the final assembly, see 04_organelle/' % (k, p))
+                continue
+            s = ctg[0][0]
+            ref, a, b = START[k]
+            r = rotate(s, refs[ref][a - 1:b])
+            if r is None:
+                warn.append('%s was not found in %s, which keeps the start and strand given by Oatk' % (
+                    'the start of the reference chloroplast' if k == 'pt' else 'cox1', k))
+            info[k]['rotated'] = r is not None
+            s = r or s
+            fa = '%s/%s.%s.fasta' % (d, self.pre, k)
+            with open(fa, 'w') as f:
+                write_fasta(f, k, s)
+            sh('minimap2 -c -x asm10 -N 50 -p 0.05 -t %d %s %s > %s.ref.paf' % (
+                self.t, q(res('organelles', 'organelles.fasta')), q(fa), q(fa[:-6])))
+            hits = paf_summary(fa[:-6] + '.ref.paf')
+            info[k].update(length=len(s), depth=round(ctg[0][2]), refs=hits)
+            if not hits or hits[0][3] < .5:
+                warn.append('%s aligns poorly to the known beet organelle genomes' % k)
+        for w in warn:
+            say('WARNING: ' + w)
+        json.dump(dict(info=info, warnings=warn, tried=cuts), open(d + '/organelle.json', 'w'), indent=1)
+
+    # 5 ---- final assembly: nuclear scaffolds with pt and mt
+    def merge(self):
+        from organelle import merge
+        d, org = self.d('05_final'), collections.OrderedDict()
+        for f in glob.glob(glob.escape(d) + '/*'):
+            os.remove(f)
+        if not self.c['skip_organelle']:
+            info = json.load(open(self.p('04_organelle', 'organelle.json')))['info']
+            for k in ('pt', 'mt'):
+                if info[k]['complete']:
+                    org.update(fasta(self.p('04_organelle', '%s.%s.fasta' % (self.pre, k))))
+        r = {}
+        for h in self.asms:
+            x = self.p('04_scaffold', '%s.%s.scaffold' % (self.pre, h))
+            r[h] = merge(x + '.fasta', x + '.agp', org, '%s/%s.%s.final' % (d, self.pre, h))
+            say('%s: %d sequences, %d bp' % (h, r[h]['sequences'], r[h]['total']))
+        json.dump(r, open(d + '/final.json', 'w'), indent=1)
+
     # 5 ---- BUSCO
     def busco(self, asm):
         if self.c['skip_busco']:
@@ -542,7 +671,9 @@ class Run:
         from methods import section
         extra = section(self, json.load(open(self.p('01_reads', 'reads.json'))),
                         json.load(open(self.p('02_hifiasm', 'assembly.json'))), LINEAGE, ORGANELLES.split(','),
-                        RES, HOME, make_parser()[1], version_of)
+                        RES, HOME, make_parser()[1], version_of,
+                        None if self.c['skip_organelle'] else
+                        json.load(open(self.p('04_organelle', 'organelle.json')))['info'], OATKDB)
         make(self, LINEAGE, ref_table(), json.load(open(os.path.join(HOME, 'data', 'EL10.2.busco.json'))), extra)
 
     def do(self, step):
@@ -565,7 +696,7 @@ def run_step(out, step):
     say('version: beetasm ' + VERSION)
     kind = step.split('.')[0]
     for t in STEP_TOOLS[kind]:
-        say('version: %s %s' % (t, version_of(t, 'busco' if kind == 'busco' else 'asm')))
+        say('version: %s %s' % (t, version_of(t)))
     t = time.time()
     r.do(step)
     os.makedirs(r.p('.done'), exist_ok=True)
@@ -622,7 +753,8 @@ def cmd_run(a):
                genome_size=a.genome_size, hom_cov=a.hom_cov, purge_level=purge_level(a.genome_type, a.purge_level),
                similarity=a.similarity, hifiasm_args=a.hifiasm_args, organelle_cov=a.organelle_cov,
                foreign_frac=a.foreign_frac, max_ref_cov=a.max_ref_cov, max_removed=a.max_removed,
-               drop_review=a.drop_review, mm2_params=a.mm2_params, skip_busco=a.skip_busco)
+               drop_review=a.drop_review, mm2_params=a.mm2_params, skip_busco=a.skip_busco,
+               scaffold_on='nuclear chromosomes', oatk_cov=a.oatk_cov, skip_organelle=a.skip_organelle)
     live = active_jobs(out)
     if live:
         die('jobs from this run are still queued or running: %s' %
@@ -632,18 +764,19 @@ def cmd_run(a):
     if os.path.exists(cf):
         saved = json.load(open(cf))
         old, created = saved['settings'], saved['version']
-        old.setdefault('genome_type', 'heterozygous')
+        for k, v in OLD_SETTINGS.items():
+            old.setdefault(k, v)
         if old['genome_type'] != a.genome_type:
             die('this run was started with --genome-type %s; use a new --out directory for %s'
                 % (old['genome_type'], a.genome_type))
         for k in new:
             if old.get(k) != new[k]:
-                need = downstream(AFFECTS[k] if k != 'skip_busco' else 'busco', STEPS)
+                need = downstream(AFFECTS[k], STEPS)
                 done = {s for s in need if os.path.exists(marker(out, s))}
                 if done - redo:
                     die('%s changed (%s -> %s), but finished steps used the old value.\n'
                         'Add --redo %s, or use a new --out directory.'
-                        % (k, old.get(k), new[k], 'busco' if k == 'skip_busco' else AFFECTS[k]))
+                        % (k, old.get(k), new[k], AFFECTS[k]))
     elif os.path.isdir(out) and os.listdir(out):
         die('%s is not empty and is not a beetasm run' % out)
     if not a.dry_run:
@@ -654,6 +787,7 @@ def cmd_run(a):
             bad += ['tool not found: ' + t for t in names if not shutil.which(t, path=tool_env(kind)['PATH'])]
         if bad:
             die('not ready to run (see "beetasm check"):\n  ' + '\n  '.join(bad))
+        make_chr_fasta()
     todo = [s for s in STEPS if s in redo or not os.path.exists(marker(out, s))]
     # a step must be repeated if something before it is
     for s in STEPS:
@@ -734,6 +868,7 @@ def make_parser():
     s.add_argument('--ref', help='local EL10.2 FASTA (NCBI accessions or chr1.. names)')
     s.add_argument('--organelles', help='local FASTA with the five organelle genomes')
     s.add_argument('--kraken', help='local Kraken2 PlusPFP database directory')
+    s.add_argument('--oatkdb', help='local OatkDB directory with the embryophyta files')
     s.add_argument('--busco', help='local %s directory' % LINEAGE)
     sp.add_parser('check', help='check tools and resources')
     F = argparse.ArgumentDefaultsHelpFormatter
@@ -748,6 +883,7 @@ def make_parser():
     r.add_argument('-t', '--threads', type=int, default=24, help='maximum threads per step')
     r.add_argument('--redo', nargs='+', default=[], metavar='STEP', help='repeat these steps and all later ones')
     r.add_argument('--dry-run', action='store_true', help='only list the steps that would run')
+    r.add_argument('--skip-organelle', action='store_true', help='leave out pt and mt')
     r.add_argument('--skip-busco', action='store_true', help='leave out BUSCO')
     g = r.add_argument_group('SLURM')
     g.add_argument('--slurm', action='store_true', help='submit each step as a linked job')
@@ -770,6 +906,9 @@ def make_parser():
     g.add_argument('--max-removed', default='40m', help='stop if more than this is removed from an assembly')
     g = r.add_argument_group('scaffolding')
     g.add_argument('--mm2-params', default='-x asm10', help='minimap2 options for RagTag')
+    g = r.add_argument_group('organelles')
+    g.add_argument('--oatk-cov', type=int, default=0, help='Oatk coverage cutoff; 0 = 6 times the nuclear '
+                   'coverage, then 4 and 9 times if a genome is not one complete circle')
     s = sp.add_parser('status', help='show the progress of a run')
     s.add_argument('-o', '--out', required=True)
     s = sp.add_parser('step', help='run one step (used by the pipeline)')

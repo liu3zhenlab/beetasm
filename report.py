@@ -79,6 +79,32 @@ def make(run, lineage, ref, ref_busco, extra=()):
                 ['%.1f (%.1f%%)' % (sca[h]['chr_bp'] / 1e6, 100 * sca[h]['chr_bp'] / scr[h]['clean']['total'])
                  for h in A] + [''] * two)
     table(['', 'EL10.2'] + list(A) + ['hap1 vs hap2'] * two, rows)
+    if not run.c['skip_organelle']:
+        org = J('04_organelle', 'organelle.json')
+        W += org['warnings']
+        L += ['## Organelle genomes', '']
+        rows = []
+        for k, name in (('pt', 'pt (chloroplast)'), ('mt', 'mt (mitochondrion)')):
+            i = org['info'][k]
+            if not i['complete']:
+                rows.append([name, 'not complete: ' + i['problem'], '', i['cutoff'], '', '', ''])
+                continue
+            r = i['refs'][0] if i['refs'] else ('none', 0, 0, 0)
+            rows.append([name, '{:,}, circular'.format(i['length']), '{:,}'.format(i['depth']), i['cutoff'], r[0],
+                         '%.2f%%' % (100 * r[1]), '%.1f%%' % (100 * r[3])])
+            tsv += [(k, 'length', i['length']), (k, 'depth', i['depth'])]
+        table(['Genome', 'Length (bp)', 'Depth', 'Oatk cutoff', 'Closest known genome', 'Identity where aligned',
+               'Share aligned to it'], rows)
+    fin = J('05_final', 'final.json')
+    L += ['## Final assembly (`05_final/`)', '']
+    table(['Assembly', 'Sequences', 'Total (Mb)', 'Chromosomes (Mb, with gaps)', 'pt (kb)', 'mt (kb)', 'Unplaced contigs',
+           'Unplaced (Mb)'],
+          [(h, f['sequences'], '%.1f' % (f['total'] / 1e6), '%d (%.1f)' % (f['chromosomes'], f['size']['chr'] / 1e6)) +
+           tuple('%.1f' % (f['size'][k] / 1e3) if f['size'][k] else 'none' for k in ('pt', 'mt')) +
+           (f['unplaced'], '%.1f' % (f['size']['unplaced'] / 1e6)) for h, f in fin.items()])
+    for h, f in fin.items():
+        tsv += [(h, 'final_' + k, v) for k, v in [('total', f['total']), ('sequences', f['sequences'])]]
+        tsv += [(h, 'final_%s_bp' % k, v) for k, v in f['size'].items()]
     if not run.c['skip_busco']:
         B = {k: run.p('05_busco', '%s.%s' % (pre, k)) for k in asm['stats']}
         S = {k: busco_summary(d) for k, d in B.items()}
@@ -109,6 +135,11 @@ def make(run, lineage, ref, ref_busco, extra=()):
         if not run.c['skip_busco'] and S['primary']['D'] > 10:
             W.append('BUSCO duplication is %.1f%% (EL10.2: %s%%): both haplotypes may be present, and '
                      '--genome-type heterozygous may be the right choice' % (S['primary']['D'], ref_busco['D']))
+    if not run.c['skip_organelle']:
+        L += ['- mt is one possible arrangement. Plant mitochondria usually hold several, joined differently at long '
+              'repeats, which reads shorter than the repeats cannot settle. Do not draw conclusions on structure from it.']
+        if two:
+            L += ['- pt and mt are the same in both final files. Keep one copy if you join hap1 and hap2 into one file.']
     L += ['- Contig order and orientation follow EL10.2, so rearrangements between contigs are hidden.', '']
     top = ['# %s %s assembly' % (pre, 'phased' if two else 'inbred (not phased)'), '']
     if W:
