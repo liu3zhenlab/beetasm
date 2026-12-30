@@ -170,18 +170,22 @@ Steps: `reads assemble screen scaffold organelle merge busco report` (or one ass
 
 | Path | Content |
 |---|---|
-| **`06_report/report.md`** | Start here: warnings, all statistics, a procedure paragraph with software versions, and the commands of every step (`summary.tsv` has the same numbers as a table) |
-| **`05_final/X.hap1.final.fasta`** | **Final assembly**: chr1-chr9, `pt`, `mt`, then unplaced contigs; with `.agp`; the same for hap2 |
-| `04_scaffold/X.hap1.scaffold.fasta` | Nuclear scaffolds only, with `.agp` |
-| `04_organelle/X.pt.fasta`, `X.mt.fasta` | Chloroplast and mitochondrial genomes; Oatk's own output is in `oatk_c*/` |
+| **`08_report/report.md`** | Start here: warnings, all statistics, a procedure paragraph with software versions, and the commands of every step (`summary.tsv` has the same numbers as a table) |
+| **`06_final/X.hap1.final.fasta`** | **Final assembly**: chr1-chr9, `pt`, `mt`, then unplaced contigs; with `.agp`; the same for hap2 |
+| `02_hifiasm/X.{primary,hap1,hap2}.fasta` | Contigs before screening |
 | `03_screen/X.hap1.clean.fasta` | Screened contigs |
 | `03_screen/X.hap1.removed.fasta` | Contigs that were removed, short ones included |
 | `03_screen/X.hap1.screen.tsv` | Evidence and call for every contig |
-| `02_hifiasm/X.{primary,hap1,hap2}.fasta` | Contigs before screening |
-| `05_busco/` | BUSCO output for the primary, hap1 and hap2 |
+| `04_scaffold/X.hap1.scaffold.fasta` | Nuclear scaffolds only, with `.agp` |
+| `05_organelle/X.pt.fasta`, `X.mt.fasta` | Chloroplast and mitochondrial genomes; Oatk's own output is in `oatk_c*/` |
+| `07_busco/` | BUSCO output for the primary, hap1 and hap2 |
 | `logs/` | One log per step |
 
 An inbred run has `primary` in place of `hap1` and `hap2` in these names.
+
+The folders are numbered in the order of the steps: `01_reads`, `02_hifiasm`, `03_screen`, `04_scaffold`,
+`05_organelle`, `06_final`, `07_busco`, `08_report`. Runs started before 0.6.0 keep their old names (`04_organelle`,
+`05_final`, `05_busco`, `06_report`), also when they are resumed. Do not rename the folders of a run yourself.
 
 When you are satisfied, `01_reads/` and `02_hifiasm/*.bin` can be deleted to save space. They are needed
 only to repeat the assembly. beetasm never changes or deletes your input files.
@@ -257,7 +261,7 @@ codons in EL10.2 too, so that alone does not indicate assembly errors.
 | `the screen would remove ...` | Check `03_screen/*.screen.tsv`; if the calls are right, raise `--max-removed` and add `--redo screen` |
 | `jobs from this run are still queued or running` | Wait, or cancel them with `scancel` |
 | `... changed, but finished steps used the old value` | Add the `--redo` shown, or use a new `--out` |
-| `no complete mt genome ...` | Look at `04_organelle/oatk_c*/`; try another `--oatk-cov` with `--redo organelle` |
+| `no complete mt genome ...` | Look at `05_organelle/oatk_c*/`; try another `--oatk-cov` with `--redo organelle` |
 | hifiasm runs out of memory | Raise `--asm-mem`; more reads need more memory |
 
 ## Please cite

@@ -76,7 +76,7 @@ def collect(run, version_of):
             seen[t] = {x or 'unknown'}
     ver = {t: ' and '.join(sorted(x)) for t, x in seen.items()}
     if not run.c['skip_busco']:              # programs that BUSCO itself reports
-        for f in glob.glob(glob.escape(run.p('05_busco')) + '/*/short_summary*.txt')[:1]:
+        for f in glob.glob(glob.escape(run.p('07_busco')) + '/*/short_summary*.txt')[:1]:
             t = open(f).read()
             for name, key in (('miniprot', 'miniprot_align'), ('HMMER', 'hmmsearch')):
                 m = re.search(key + r': (\S+)', t)

@@ -7,7 +7,7 @@ reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organelle/co
 """
 import argparse, collections, glob, gzip, json, math, os, re, shlex, shutil, subprocess, sys, time, zipfile
 
-VERSION = '0.5.0'
+VERSION = '0.6.0'
 HOME = os.path.dirname(os.path.realpath(__file__))
 RES = os.environ.get('BEETASM_RESOURCES', os.path.join(HOME, 'resources'))
 LINEAGE = 'eudicotyledons_odb12'
@@ -64,6 +64,14 @@ AFFECTS = dict(prefix='reads', bams='reads', fastqs='reads', min_rq='reads', gen
 # settings that older versions did not record, with the value they stood for
 OLD_SETTINGS = dict(genome_type='heterozygous', scaffold_on='all EL10.2 sequences', oatk_cov=0, skip_organelle=False,
                     min_contig=0, fastqs=[])
+
+# output folders are numbered in the order of the steps; runs started before 0.6.0 (layout 1) keep their old names
+LAYOUT = 2
+OLD_DIRS = {'05_organelle': '04_organelle', '06_final': '05_final', '07_busco': '05_busco', '08_report': '06_report'}
+
+
+def folder(name, layout=LAYOUT):
+    return name if layout >= 2 else OLD_DIRS.get(name, name)
 
 
 def steps_of(genome_type):
@@ -459,15 +467,18 @@ def stats(lengths):
 class Run:
     def __init__(self, out):
         self.out = os.path.abspath(out)
-        self.c = json.load(open(self.p('config.json')))
+        self.c = json.load(open(os.path.join(self.out, 'config.json')))
         self.pre = self.c['prefix']
         self.type = self.c.get('genome_type', 'heterozygous')    # runs of version 0.1.0 have no type
         self.steps = steps_of(self.type)
         self.asms = ('primary',) if self.type == 'inbred' else ('hap1', 'hap2')
         self.t = int(os.environ.get('SLURM_CPUS_PER_TASK') or self.c['threads'])
 
-    def p(self, *x):
-        return os.path.join(self.out, *x)
+    def folder(self, name):
+        return folder(name, self.c.get('layout', 1))
+
+    def p(self, name, *x):
+        return os.path.join(self.out, self.folder(name), *x)
 
     def d(self, name):
         os.makedirs(self.p(name), exist_ok=True)
@@ -630,12 +641,12 @@ class Run:
         h, v = [l.split() for l in open(rt + '/ragtag.scaffold.stats')][:2]
         json.dump(dict(lengths=L, chr_bp=placed, ragtag=dict(zip(h, map(int, v)))), open(out + '.json', 'w'), indent=1)
 
-    # 4 ---- chloroplast and mitochondrion, from the reads
+    # 5 ---- chloroplast and mitochondrion, from the reads
     def organelle(self):
         from organelle import oatk_contigs, paf_summary, problem, rotate
         if self.c['skip_organelle']:
             return say('skipped')
-        d = self.d('04_organelle')
+        d = self.d('05_organelle')
         for f in glob.glob(glob.escape(d) + '/*'):          # results of an earlier attempt
             shutil.rmtree(f) if os.path.isdir(f) else os.remove(f)
         asm = json.load(open(self.p('02_hifiasm', 'assembly.json')))
@@ -664,7 +675,8 @@ class Run:
         for k, (p, c, ctg) in best.items():
             info[k] = dict(complete=not p, problem=p, cutoff=c)
             if p:
-                warn.append('no complete %s genome (%s); it is not in the final assembly, see 04_organelle/' % (k, p))
+                warn.append('no complete %s genome (%s); it is not in the final assembly, see %s/' % (
+                    k, p, self.folder('05_organelle')))
                 continue
             s = ctg[0][0]
             ref, a, b = START[k]
@@ -687,17 +699,17 @@ class Run:
             say('WARNING: ' + w)
         json.dump(dict(info=info, warnings=warn, tried=cuts), open(d + '/organelle.json', 'w'), indent=1)
 
-    # 5 ---- final assembly: nuclear scaffolds with pt and mt
+    # 6 ---- final assembly: nuclear scaffolds with pt and mt
     def merge(self):
         from organelle import merge
-        d, org = self.d('05_final'), collections.OrderedDict()
+        d, org = self.d('06_final'), collections.OrderedDict()
         for f in glob.glob(glob.escape(d) + '/*'):
             os.remove(f)
         if not self.c['skip_organelle']:
-            info = json.load(open(self.p('04_organelle', 'organelle.json')))['info']
+            info = json.load(open(self.p('05_organelle', 'organelle.json')))['info']
             for k in ('pt', 'mt'):
                 if info[k]['complete']:
-                    org.update(fasta(self.p('04_organelle', '%s.%s.fasta' % (self.pre, k))))
+                    org.update(fasta(self.p('05_organelle', '%s.%s.fasta' % (self.pre, k))))
         r = {}
         for h in self.asms:
             x = self.p('04_scaffold', '%s.%s.scaffold' % (self.pre, h))
@@ -705,18 +717,18 @@ class Run:
             say('%s: %d sequences, %d bp' % (h, r[h]['sequences'], r[h]['total']))
         json.dump(r, open(d + '/final.json', 'w'), indent=1)
 
-    # 5 ---- BUSCO
+    # 7 ---- BUSCO
     def busco(self, asm):
         if self.c['skip_busco']:
             return say('skipped')
-        d = self.d('05_busco')
+        d = self.d('07_busco')
         fa = (self.p('02_hifiasm', self.pre + '.primary.fasta') if asm not in self.asms else
               self.p('03_screen', '%s.%s.clean.fasta' % (self.pre, asm)))
         sh('cd %s && busco -f -i %s -m genome -l %s -c %d -o %s.%s --out_path . '
            '--download_path %s --offline --opt-out-run-stats'
            % (q(d), q(fa), q(lineage_dir()), self.t, q(self.pre), asm, q(res('busco_downloads'))), 'busco')
 
-    # 6 ---- report
+    # 8 ---- report
     def report(self):
         from report import make
         from methods import section
@@ -724,7 +736,7 @@ class Run:
                         json.load(open(self.p('02_hifiasm', 'assembly.json'))), LINEAGE, ORGANELLES.split(','),
                         RES, HOME, make_parser()[1], version_of,
                         None if self.c['skip_organelle'] else
-                        json.load(open(self.p('04_organelle', 'organelle.json')))['info'], OATKDB)
+                        json.load(open(self.p('05_organelle', 'organelle.json')))['info'], OATKDB)
         make(self, LINEAGE, ref_table(), json.load(open(os.path.join(HOME, 'data', 'EL10.2.busco.json'))), extra)
 
     def do(self, step):
@@ -816,10 +828,10 @@ def cmd_run(a):
         die('jobs from this run are still queued or running: %s' %
             ' '.join('%s=%s' % (s, j[0]) for s, j in live.items()))
     redo = set().union(*(downstream(s, STEPS) for s in a.redo)) if a.redo else set()
-    cf, created = os.path.join(out, 'config.json'), VERSION
+    cf, created, layout = os.path.join(out, 'config.json'), VERSION, LAYOUT
     if os.path.exists(cf):
         saved = json.load(open(cf))
-        old, created = saved['settings'], saved['version']
+        old, created, layout = saved['settings'], saved['version'], saved.get('layout', 1)
         for k, v in OLD_SETTINGS.items():
             old.setdefault(k, v)
         if old['genome_type'] != a.genome_type:
@@ -844,6 +856,7 @@ def cmd_run(a):
         if bad:
             die('not ready to run (see "beetasm check"):\n  ' + '\n  '.join(bad))
         make_chr_fasta()
+    result = os.path.join(out, folder('08_report', layout), 'report.md')
     todo = [s for s in STEPS if s in redo or not os.path.exists(marker(out, s))]
     # a step must be repeated if something before it is
     for s in STEPS:
@@ -851,7 +864,7 @@ def cmd_run(a):
             todo.append(s)
     todo = [s for s in STEPS if s in todo]
     if not todo:
-        return say('everything is finished: ' + os.path.join(out, '06_report', 'report.md'))
+        return say('everything is finished: ' + result)
     if a.dry_run:
         print('would run: ' + ' '.join(todo))
         return
@@ -859,7 +872,7 @@ def cmd_run(a):
     for s in todo:
         if os.path.exists(marker(out, s)):
             os.remove(marker(out, s))
-    cfg = dict(new, bams=bams, fastqs=fastqs, threads=a.threads, settings=new, version=created)
+    cfg = dict(new, bams=bams, fastqs=fastqs, threads=a.threads, settings=new, version=created, layout=layout)
     json.dump(cfg, open(cf + '.part', 'w'), indent=1)
     os.rename(cf + '.part', cf)
     me = [sys.executable, os.path.join(HOME, 'beetasm.py'), 'step', '-o', out]
@@ -872,7 +885,7 @@ def cmd_run(a):
             if r.returncode:
                 sys.stderr.write(''.join(open(log).readlines()[-15:]))
                 die('%s failed; fix the cause and run the same command again to resume' % s)
-        return say('finished: ' + os.path.join(out, '06_report', 'report.md'))
+        return say('finished: ' + result)
     jobs = {}
     for s in todo:
         deps, cpu, mem, tm = STEPS[s]

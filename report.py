@@ -82,7 +82,7 @@ def make(run, lineage, ref, ref_busco, extra=()):
                  for h in A] + [''] * two)
     table(['', 'EL10.2'] + list(A) + ['hap1 vs hap2'] * two, rows)
     if not run.c['skip_organelle']:
-        org = J('04_organelle', 'organelle.json')
+        org = J('05_organelle', 'organelle.json')
         W += org['warnings']
         L += ['## Organelle genomes', '']
         rows = []
@@ -97,8 +97,8 @@ def make(run, lineage, ref, ref_busco, extra=()):
             tsv += [(k, 'length', i['length']), (k, 'depth', i['depth'])]
         table(['Genome', 'Length (bp)', 'Depth', 'Oatk cutoff', 'Closest known genome', 'Identity where aligned',
                'Share aligned to it'], rows)
-    fin = J('05_final', 'final.json')
-    L += ['## Final assembly (`05_final/`)', '']
+    fin = J('06_final', 'final.json')
+    L += ['## Final assembly (`%s/`)' % run.folder('06_final'), '']
     table(['Assembly', 'Sequences', 'Total (Mb)', 'Chromosomes (Mb, with gaps)', 'pt (kb)', 'mt (kb)', 'Unplaced contigs',
            'Unplaced (Mb)'],
           [(h, f['sequences'], '%.1f' % (f['total'] / 1e6), '%d (%.1f)' % (f['chromosomes'], f['size']['chr'] / 1e6)) +
@@ -108,7 +108,7 @@ def make(run, lineage, ref, ref_busco, extra=()):
         tsv += [(h, 'final_' + k, v) for k, v in [('total', f['total']), ('sequences', f['sequences'])]]
         tsv += [(h, 'final_%s_bp' % k, v) for k, v in f['size'].items()]
     if not run.c['skip_busco']:
-        B = {k: run.p('05_busco', '%s.%s' % (pre, k)) for k in asm['stats']}
+        B = {k: run.p('07_busco', '%s.%s' % (pre, k)) for k in asm['stats']}
         S = {k: busco_summary(d) for k, d in B.items()}
         L += ['## BUSCO (%s, %%)' % lineage, '']
         table(['Assembly', 'Complete', 'Single', 'Duplicated', 'Fragmented', 'Missing', 'Internal stops*'],
@@ -146,7 +146,7 @@ def make(run, lineage, ref, ref_busco, extra=()):
     top = ['# %s %s assembly' % (pre, 'phased' if two else 'inbred (not phased)'), '']
     if W:
         top += ['## Check these', ''] + ['- ' + w for w in W] + ['']
-    d = run.d('06_report')
+    d = run.d('08_report')
     open(d + '/report.md', 'w').write('\n'.join(top + L))
     with open(d + '/summary.tsv', 'w') as o:
         o.write('assembly\tmeasure\tvalue\n')
