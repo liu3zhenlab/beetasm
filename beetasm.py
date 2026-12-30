@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""beetasm: assembly of beet genomes from PacBio HiFi BAM files.
+"""beetasm: assembly of beet genomes from PacBio HiFi reads (BAM or FASTQ).
 
-BAM -> reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organelle/contaminant screen
+reads -> hifiasm (two haplotypes, or one assembly for an inbred) -> organelle/contaminant screen
     -> RagTag on the EL10.2 chromosomes -> merged with pt and mt, which Oatk assembles from the reads
     + BUSCO + report.  Runs locally or as linked SLURM jobs; resumable.
 """
 import argparse, collections, glob, gzip, json, math, os, re, shlex, shutil, subprocess, sys, time, zipfile
 
-VERSION = '0.4.0'
+VERSION = '0.5.0'
 HOME = os.path.dirname(os.path.realpath(__file__))
 RES = os.environ.get('BEETASM_RESOURCES', os.path.join(HOME, 'resources'))
 LINEAGE = 'eudicotyledons_odb12'
@@ -56,14 +56,14 @@ STEP_TOOLS = dict(reads=['samtools', 'bgzip'], assemble=['hifiasm'], screen=['mi
                   scaffold=['ragtag.py', 'minimap2'], organelle=['oatk', 'nhmmscan', 'minimap2'], merge=[],
                   busco=['busco'], report=[])
 # which step a setting first affects
-AFFECTS = dict(prefix='reads', bams='reads', min_rq='reads', genome_size='assemble', hom_cov='assemble',
+AFFECTS = dict(prefix='reads', bams='reads', fastqs='reads', min_rq='reads', genome_size='assemble', hom_cov='assemble',
                purge_level='assemble', similarity='assemble', hifiasm_args='assemble',
                organelle_cov='screen', foreign_frac='screen', max_ref_cov='screen', max_removed='screen',
                drop_review='screen', min_contig='screen', mm2_params='scaffold', scaffold_on='scaffold', oatk_cov='organelle', skip_organelle='organelle',
                skip_busco='busco')
 # settings that older versions did not record, with the value they stood for
 OLD_SETTINGS = dict(genome_type='heterozygous', scaffold_on='all EL10.2 sequences', oatk_cov=0, skip_organelle=False,
-                    min_contig=0)
+                    min_contig=0, fastqs=[])
 
 
 def steps_of(genome_type):
@@ -114,9 +114,9 @@ def tool_env(kind):
     return e
 
 
-def sh(cmd, kind='asm', stderr=None):
+def sh(cmd, kind='asm', stderr=None, show=None):
     """run a bash command line; stop the pipeline step if any part fails"""
-    say('$ ' + cmd)
+    say(show or '$ ' + cmd)
     r = subprocess.run(['bash', '-o', 'pipefail', '-ec', cmd], env=tool_env(kind), stderr=stderr)
     if r.returncode:
         die('command failed (exit %d): %s' % (r.returncode, cmd))
@@ -196,6 +196,41 @@ def fasta(path):
                 buf.append(l.strip())
     if name is not None:
         yield name, ''.join(buf)
+
+
+def is_gzip(path):
+    with open(path, 'rb') as f:
+        return f.read(2) == b'\x1f\x8b'
+
+
+def check_input(path, kind):
+    """stop early if a reads file is clearly not of the type it was given as ('bam' or 'fastq')"""
+    if not os.path.isfile(path):
+        die('no such file: ' + path)
+    try:
+        with (gzip.open if is_gzip(path) else open)(path, 'rb') as f:
+            h = f.read(4)
+    except (OSError, EOFError):
+        die('cannot be read as a gzip file: ' + path)
+    if kind == 'fastq' and h[:1] != b'@':
+        what = ('empty' if not h else 'a BAM file; use --bam' if h[:3] == b'BAM' else
+                'FASTA, which has no base qualities' if h[:1] == b'>' else 'something else')
+        die('--fastq needs a plain or gzip-compressed FASTQ file, but %s is %s' % (path, what))
+    if kind == 'bam' and h[:1] == b'@' and h[3:4] != b'\t':     # a SAM header starts with e.g. "@HD<tab>"
+        die('%s looks like FASTQ; use --fastq' % path)
+
+
+# checks a four-line FASTQ and prints the number of reads and bases
+COUNT_FASTQ = r"""
+function bad(m) { print "FASTQ line " NR ": " m > "/dev/stderr"; e = 1; exit 1 }
+i % 4 == 0 && /^\r?$/ { next }
+{ i++ }
+i % 4 == 1 && !/^@/ { bad("a read name starting with @ was expected") }
+i % 4 == 2 { sub(/\r$/, ""); l = length($0); n++; b += l }
+i % 4 == 3 && !/^\+/ { bad("a line starting with + was expected (each read must have four lines)") }
+i % 4 == 0 { sub(/\r$/, ""); if (length($0) != l) bad("sequence and quality differ in length") }
+END { if (e) exit 1; if (i % 4) bad("the file ends inside a read"); print n + 0, b + 0 }
+"""
 
 
 def write_fasta(f, name, seq):
@@ -438,9 +473,9 @@ class Run:
         os.makedirs(self.p(name), exist_ok=True)
         return self.p(name)
 
-    # 1 ---- BAM to FASTQ
+    # 1 ---- reads: BAM to FASTQ; a FASTQ is checked and used where it is
     def reads(self):
-        d, info = self.d('01_reads'), []
+        d, info, warn = self.d('01_reads'), [], []
         for i, b in enumerate(self.c['bams'], 1):
             fq = '%s/%s.%d.fastq.gz' % (d, self.pre, i)
             cnt = fq + '.count'
@@ -458,9 +493,24 @@ class Run:
             if not n:
                 die('no reads passed the filter in ' + b)
             os.rename(fq + '.part', fq)
-            info.append(dict(bam=b, fastq=fq, reads=n, bases=bases))
-            say('%s: %d reads, %.2f Gb' % (os.path.basename(b), n, bases / 1e9))
-        json.dump(dict(id=time.time(), files=info), open(d + '/reads.json', 'w'), indent=1)
+            info.append(dict(file=b, fastq=fq, reads=n, bases=bases))
+        for b in self.c.get('fastqs', []):
+            cnt = d + '/fastq.count'
+            sh("%s %s | LC_ALL=C awk %s > %s" % ('gzip -cd' if is_gzip(b) else 'cat', q(b), q(COUNT_FASTQ), q(cnt)),
+               show='check and count the reads of ' + q(b))
+            n, bases = map(int, open(cnt).read().split())
+            os.remove(cnt)
+            if not n:
+                die('no reads in ' + b)
+            info.append(dict(file=b, fastq=b, reads=n, bases=bases))
+        for f in info:
+            say('%s: %d reads, %.2f Gb' % (os.path.basename(f['file']), f['reads'], f['bases'] / 1e9))
+            if f['bases'] < 1000 * f['reads']:
+                warn.append('the reads of %s are only %.0f bp long on average; are they PacBio HiFi reads?'
+                            % (os.path.basename(f['file']), f['bases'] / f['reads']))
+        for w in warn:
+            say('WARNING: ' + w)
+        json.dump(dict(id=time.time(), files=info, warnings=warn), open(d + '/reads.json', 'w'), indent=1)
 
     # 2 ---- assembly
     def assemble(self):
@@ -696,7 +746,7 @@ def run_step(out, step):
     say('start ' + step)
     say('version: beetasm ' + VERSION)
     kind = step.split('.')[0]
-    for t in STEP_TOOLS[kind]:
+    for t in STEP_TOOLS[kind] if kind != 'reads' or r.c['bams'] else []:
         say('version: %s %s' % (t, version_of(t)))
     t = time.time()
     r.do(step)
@@ -741,18 +791,21 @@ def purge_level(genome_type, level):
 def cmd_run(a):
     STEPS = steps_of(a.genome_type)
     out = os.path.abspath(a.out)
-    bams = [os.path.realpath(b) for b in a.bam]
-    for b in bams:
-        if not os.path.isfile(b):
-            die('no such BAM: ' + b)
-    if len(set(bams)) < len(bams):
-        die('the same BAM is listed twice')
+    bams, fastqs = [os.path.realpath(b) for b in a.bam], [os.path.realpath(f) for f in a.fastq]
+    if not bams and not fastqs:
+        die('give the reads with --bam or --fastq')
+    for kind, files in (('bam', bams), ('fastq', fastqs)):
+        for f in files:
+            check_input(f, kind)
+    if len(set(bams + fastqs)) < len(bams + fastqs):
+        die('the same reads file is listed twice')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+', a.prefix):
         die('--prefix may contain only letters, digits, _ . -')
     size(a.genome_size), size(a.max_removed)
     if a.min_contig < 0:
         die('--min-contig cannot be negative')
-    new = dict(genome_type=a.genome_type, prefix=a.prefix, bams=[[b, os.path.getsize(b)] for b in bams], min_rq=a.min_rq,
+    new = dict(genome_type=a.genome_type, prefix=a.prefix, bams=[[b, os.path.getsize(b)] for b in bams],
+               fastqs=[[f, os.path.getsize(f)] for f in fastqs], min_rq=a.min_rq,
                genome_size=a.genome_size, hom_cov=a.hom_cov, purge_level=purge_level(a.genome_type, a.purge_level),
                similarity=a.similarity, hifiasm_args=a.hifiasm_args, organelle_cov=a.organelle_cov,
                foreign_frac=a.foreign_frac, max_ref_cov=a.max_ref_cov, max_removed=a.max_removed,
@@ -806,7 +859,7 @@ def cmd_run(a):
     for s in todo:
         if os.path.exists(marker(out, s)):
             os.remove(marker(out, s))
-    cfg = dict(new, bams=bams, threads=a.threads, settings=new, version=created)
+    cfg = dict(new, bams=bams, fastqs=fastqs, threads=a.threads, settings=new, version=created)
     json.dump(cfg, open(cf + '.part', 'w'), indent=1)
     os.rename(cf + '.part', cf)
     me = [sys.executable, os.path.join(HOME, 'beetasm.py'), 'step', '-o', out]
@@ -876,7 +929,9 @@ def make_parser():
     sp.add_parser('check', help='check tools and resources')
     F = argparse.ArgumentDefaultsHelpFormatter
     r = sp.add_parser('run', help='run or resume the pipeline', formatter_class=F)
-    r.add_argument('-b', '--bam', nargs='+', required=True, help='HiFi BAM file(s), all from ONE genotype')
+    r.add_argument('-b', '--bam', nargs='+', default=[], help='HiFi BAM file(s)')
+    r.add_argument('-q', '--fastq', nargs='+', default=[], help='HiFi FASTQ file(s), plain or gzip-compressed. Give '
+                   '--bam, --fastq or both; all reads must come from ONE genotype')
     r.add_argument('-p', '--prefix', required=True, help='sample name used in file names')
     r.add_argument('-o', '--out', required=True, help='output directory')
     r.add_argument('-g', '--genome-type', default='heterozygous', choices=('heterozygous', 'inbred'),
@@ -895,7 +950,7 @@ def make_parser():
     g.add_argument('--mail', default='', help='e-mail on failure and at the end')
     g.add_argument('--sbatch-args', default='', help='extra sbatch options, e.g. "--partition=x"')
     g = r.add_argument_group('assembly')
-    g.add_argument('--min-rq', type=float, default=.99, help='minimum read accuracy (rq tag)')
+    g.add_argument('--min-rq', type=float, default=.99, help='minimum read accuracy (rq tag); BAM only')
     g.add_argument('--genome-size', default='700m', help='haploid genome size, used to find the homozygous peak')
     g.add_argument('--hom-cov', type=int, default=0, help='homozygous coverage; 0 = detect')
     g.add_argument('--purge-level', type=int, choices=(1, 2, 3), help='hifiasm -l for a heterozygous genome; not set = 3')

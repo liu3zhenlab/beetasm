@@ -1,10 +1,10 @@
 # beetasm
 
-Genome assembly of beet from PacBio HiFi BAM files: two phased haplotypes for a heterozygous plant, or one
+Genome assembly of beet from PacBio HiFi reads (BAM or FASTQ): two phased haplotypes for a heterozygous plant, or one
 assembly for an inbred, each with nine nuclear chromosomes and the chloroplast and mitochondrial genomes.
 
 ```
-HiFi BAM(s) -> FASTQ -+-> hifiasm (heterozygous: hap1, hap2, primary; inbred: primary)
+HiFi BAM or FASTQ ----+-> hifiasm (heterozygous: hap1, hap2, primary; inbred: primary)
                       |     -> remove organelle, contaminant and short contigs     -> BUSCO
                       |     -> scaffold on the nine EL10.2 chromosomes (RagTag) -+
                       |                                                          |
@@ -97,7 +97,24 @@ beetasm status -o SAMPLE_phased
 beetasm run -b plant.hifi_reads.bam -p SAMPLE -o SAMPLE_phased -t 24
 ```
 
-Several BAM files can follow `-b`. **They must all come from the same genotype** (one plant or its clones):
+### Input reads
+
+| Input | Option | Notes |
+|---|---|---|
+| BAM | `-b`, `--bam` | reads below `--min-rq` (0.99) are left out; the rest are written to `01_reads/` as FASTQ |
+| FASTQ, plain or gzip | `-q`, `--fastq` | checked and used where it is, without making a copy; keep it until the run is finished |
+
+```bash
+beetasm run --slurm -q cell1.fastq.gz cell2.fastq -p SAMPLE -o SAMPLE_phased
+```
+
+- **A FASTQ must hold HiFi reads only** (accuracy of at least 0.99, Q20). It has no accuracy tag, so `--min-rq` does not
+  apply to it. If it comes from a `ccs` run that also kept other reads, filter it first or use the BAM.
+- Gzip is recognised from the content, not from the file name. Each read must have four lines.
+- Several files can follow `-b` and `-q`, and both can be used in one run. Do not give the same reads twice, for example
+  a BAM and the FASTQ made from it: that doubles the coverage.
+
+**All files must come from the same genotype** (one plant or its clones):
 other plants add extra haplotypes and spoil the phasing.
 
 ### Heterozygous or inbred
@@ -121,6 +138,7 @@ Useful options (`beetasm run -h` lists all):
 |---|---|---|
 | `-g`, `--genome-type` | `heterozygous` | see above |
 | `--purge-level` | 3 | hifiasm `-l` (1-3) for a heterozygous genome |
+| `--min-rq` | 0.99 | minimum accuracy of reads taken from a BAM |
 | `--dry-run` | | list the steps that would run |
 | `--genome-size` | `700m` | haploid size, used to recognise the homozygous coverage peak |
 | `--hom-cov` | detect | set the homozygous coverage yourself |
@@ -166,7 +184,7 @@ Steps: `reads assemble screen scaffold organelle merge busco report` (or one ass
 An inbred run has `primary` in place of `hap1` and `hap2` in these names.
 
 When you are satisfied, `01_reads/` and `02_hifiasm/*.bin` can be deleted to save space. They are needed
-only to repeat the assembly.
+only to repeat the assembly. beetasm never changes or deletes your input files.
 
 ## 5. How it decides
 
@@ -235,6 +253,7 @@ codons in EL10.2 too, so that alone does not indicate assembly errors.
 | `setup is incomplete` | A server was unavailable (the BUSCO server often is). Repeat `setup`: it retries only the missing parts. Or give a local copy, e.g. `--busco` |
 | `envs/... was installed in ...` | The package was moved. Delete that directory and repeat `install.sh` |
 | `envs/... is incomplete` | An install was interrupted. Delete that directory and repeat `install.sh` |
+| `FASTQ line N: ...` | The file is damaged, incomplete or not a four-line FASTQ. Copy or export it again |
 | `the screen would remove ...` | Check `03_screen/*.screen.tsv`; if the calls are right, raise `--max-removed` and add `--redo screen` |
 | `jobs from this run are still queued or running` | Wait, or cancel them with `scancel` |
 | `... changed, but finished steps used the old value` | Add the `--redo` shown, or use a new `--out` |

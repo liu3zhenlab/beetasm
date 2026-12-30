@@ -3,11 +3,12 @@ import glob, os, re, shlex
 from concurrent.futures import ThreadPoolExecutor
 
 ORDER = ('samtools', 'bgzip', 'hifiasm', 'minimap2', 'kraken2', 'ragtag.py', 'oatk', 'nhmmscan', 'busco')
-WHAT = dict(reads='BAM to FASTQ', assemble='Assembly', screen='Organelle and contaminant screen',
+WHAT = dict(reads='Reads', assemble='Assembly', screen='Organelle and contaminant screen',
             scaffold='Scaffolding on the EL10.2 chromosomes',
             organelle='Chloroplast and mitochondrion', merge='Final assembly', busco='BUSCO')
 # work done inside beetasm, which has no command line of its own
-INSIDE = dict(reads='beetasm.py then counts the reads and removes ".part" from the file names.',
+INSIDE = dict(reads='beetasm.py counts the reads. It removes ".part" from the names of files made from a BAM. A FASTQ given as '
+                    'input is only checked, and the later steps read it where it is.',
               assemble='beetasm.py then writes the GFA contigs as FASTA.',
               screen='screen.py then calls each contig keep, organelle, contaminant, short or review.',
               scaffold='beetasm.py then removes the "_RagTag" suffix from the sequence names.',
@@ -42,10 +43,12 @@ def shorten(cmd, places):
 
 def run_command(run, parser):
     """the beetasm command with every setting that differs from its default"""
-    x = ['beetasm run', '--genome-type ' + run.type, '-b ' + ' '.join(map(shlex.quote, run.c['bams'])),
+    files = [o + ' ' + ' '.join(map(shlex.quote, run.c.get(k) or [])) for o, k in (('-b', 'bams'), ('-q', 'fastqs'))
+             if run.c.get(k)]
+    x = ['beetasm run', '--genome-type ' + run.type] + files + [
          '-p ' + run.pre, '-o ' + shlex.quote(run.out)]
     for k, v in run.c['settings'].items():
-        if k in ('genome_type', 'prefix', 'bams', 'scaffold_on') or v == parser.get_default(k) or (
+        if k in ('genome_type', 'prefix', 'bams', 'fastqs', 'scaffold_on') or v == parser.get_default(k) or (
                 k == 'purge_level' and v in (0, 3)):
             continue
         o = '--' + k.replace('_', '-')
@@ -66,6 +69,7 @@ def collect(run, version_of):
             seen.setdefault(t, set()).add(x)
     skip = {t for t, k in (('busco', 'skip_busco'), ('oatk', 'skip_organelle'), ('nhmmscan', 'skip_organelle'))
             if run.c.get(k)}
+    skip |= set() if run.c['bams'] else {'samtools', 'bgzip'}
     late = [t for t in ORDER if t not in seen and t not in skip]
     with ThreadPoolExecutor(8) as ex:        # some tools start slowly
         for t, x in zip(late, ex.map(version_of, late)):
@@ -87,12 +91,18 @@ def paragraph(run, reads, asm, cmds, ver, lineage, organelles, release='', org=N
     hif = ' '.join(cmds.get('assemble', []))
     v = lambda t: 'v' + ver.get(t, 'unknown').lstrip('v')
     pct = lambda x: '%g%%' % (100 * x)
-    p = ['PacBio HiFi reads of %s were extracted from %d BAM file%s with samtools (%s), keeping reads with a '
-         'predicted accuracy (rq) of at least %s, and compressed with bgzip (%s). This gave %s reads and %.1f Gb, '
-         'about %.0fx of a haploid genome size of %sb.' % (
-             run.pre, len(c['bams']), 's' * (len(c['bams']) > 1), v('samtools'), c['min_rq'], v('bgzip'),
+    nb, nf, p = len(c['bams']), len(c.get('fastqs') or []), []
+    if nb:
+        p.append('PacBio HiFi reads of %s were extracted from %d BAM file%s with samtools (%s), keeping reads with a '
+                 'predicted accuracy (rq) of at least %s, and compressed with bgzip (%s).' % (
+                     run.pre, nb, 's' * (nb > 1), v('samtools'), c['min_rq'], v('bgzip')))
+    if nf:
+        p.append('%s %d FASTQ file%s as provided, without further filtering.' % (
+            'More reads were taken from' if nb else 'PacBio HiFi reads of %s were taken from' % run.pre,
+            nf, 's' * (nf > 1)))
+    p.append('This gave %s reads and %.1f Gb, about %.0fx of a haploid genome size of %sb.' % (
              '{:,}'.format(n), gb, asm['expected'], re.sub('([kmgKMG])$', lambda m: ' ' + m[1].upper().replace('K', 'k'),
-                                                         c['genome_size']))]
+                                                         c['genome_size'])))
     if inbred:
         p.append('Because the plant was treated as inbred (homozygous), the reads were assembled with hifiasm (%s) '
                  'without purging of haplotypic duplications (-l0), and the primary contigs were used.' % v('hifiasm'))
@@ -170,7 +180,7 @@ def section(run, reads, asm, lineage, organelles, resources, home, parser, versi
         if (kind == 'busco' and run.c['skip_busco']) or (kind == 'organelle' and run.c['skip_organelle']):
             continue
         L += ['**%d. %s%s** (`%s`)' % (i, WHAT[kind], ', ' + arg if arg else '', s), '']
-        L += (['```bash'] + [shorten(x, places) for x in c] + ['```', '']) if c else ([] if kind == 'merge' else ['No commands found in its log.', ''])
+        L += (['```bash'] + [shorten(x, places) for x in c] + ['```', '']) if c else ([] if kind in ('merge', 'reads') else ['No commands found in its log.', ''])
         if kind in INSIDE:
             L += [INSIDE[kind], '']
     return L

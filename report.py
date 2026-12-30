@@ -28,7 +28,7 @@ def make(run, lineage, ref, ref_busco, extra=()):
     rd, asm = J('01_reads', 'reads.json'), J('02_hifiasm', 'assembly.json')
     scr = {h: J('03_screen', '%s.%s.screen.json' % (pre, h)) for h in A}
     sca = {h: J('04_scaffold', '%s.%s.scaffold.json' % (pre, h)) for h in A}
-    W += asm['warnings']
+    W += rd.get('warnings', []) + asm['warnings']
     tsv = []
 
     def table(head, rows):
@@ -38,8 +38,8 @@ def make(run, lineage, ref, ref_busco, extra=()):
         L.append('')
 
     L += ['## Reads and coverage', '']
-    table(['BAM', 'Reads', 'Bases (Gb)'],
-          [(os.path.basename(f['bam']), '{:,}'.format(f['reads']), '%.2f' % (f['bases'] / 1e9)) for f in rd['files']])
+    table(['File', 'Reads', 'Bases (Gb)'],
+          [(os.path.basename(f.get('file') or f['bam']), '{:,}'.format(f['reads']), '%.2f' % (f['bases'] / 1e9)) for f in rd['files']])
     L += ['Homozygous coverage used by hifiasm: **%s** (expected from the read total: %s).' %
           (asm['hom_cov'] or 'not reported', asm['expected']), '', '## Contigs', '']
     sets = [('Primary' if k == 'primary' else k, v) for k, v in asm['stats'].items()]
